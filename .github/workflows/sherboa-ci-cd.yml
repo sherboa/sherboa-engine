@@ -1,9 +1,10 @@
 name: sherboa CI/CD
 
 on:
-    push:
-      branches:
-          - main
+  push:
+    branches:
+      - main
+  workflow_dispatch:
 
 
 permissions:
@@ -48,6 +49,7 @@ jobs:
           docker push $IMAGE_URI:${{ github.sha }}   # Push the tagged Docker image to the Amazon ECR repository
       
       - name: Deploy to EC2 via SSM   # Use AWS Systems Manager (SSM) to deploy the newly built Docker image to the specified EC2 instance
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         run: |
           IMAGE_URI=557643338880.dkr.ecr.us-east-1.amazonaws.com/sherboa-engine
           IMAGE_TAG=${{ github.sha }}
