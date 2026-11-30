@@ -4,6 +4,7 @@ on:
   push:
     branches:
       - main
+      - feature/docker-compose-deployment
   workflow_dispatch:
 
 
