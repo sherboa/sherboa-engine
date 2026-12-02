@@ -1,5 +1,6 @@
 # This is the main FastAPI application file for the VMAF, PSNR, and SSIM API. It defines the endpoints and handles video file uploads, validation, and quality metric computation.
 
+from datetime import datetime, time
 import subprocess
 import json
 import re
@@ -45,6 +46,8 @@ def video_compare(reference, distorted, offset: float = 0.0) -> dict:
     - A dictionary containing VMAF, PSNR and SSIM results.
     """
 
+    function_start = time.time()  # Record the start time of the function execution to measure the total time taken for video comparison and quality metric computation.
+
     vmaf_output = "/tmp/vmaf.json"  # Path to the temporary output file for VMAF results in JSON format
     psnr_output = "/tmp/psnr.log"  # Path to the temporary output file for PSNR results in log format
     ssim_output = "/tmp/ssim.log"  # Path to the temporary output file for SSIM results in log format
@@ -73,6 +76,10 @@ def video_compare(reference, distorted, offset: float = 0.0) -> dict:
             offset,
         )
 
+        print(f"OVERLAP DURATION: {overlap_duration:.2f}s", flush=True)  # Print the overlap duration between the reference and distorted video files for debugging purposes
+        print(f"REFERENCE FPS: {reference_fps}", flush=True)  # Print the frame rates of both videos for debugging purposes
+        print(f"DISTORTED FPS: {distorted_fps}", flush=True)  # Print the frame rates of both videos for debugging purposes
+
         command = [
             str(FFMPEG),  # Use the FFMPEG command to invoke FFmpeg for video processing
             "-i", distorted,  # Path to the distorted video file as input
@@ -99,6 +106,10 @@ def video_compare(reference, distorted, offset: float = 0.0) -> dict:
         ]
 
         try:
+            print(f"[{datetime.now()}] FFMPEG START")  # Print a log message indicating the start of the FFmpeg command execution, along with the current timestamp for tracking purposes
+
+            start = time.perf_counter()  # Record the start time of the FFmpeg command execution to measure the time taken for video quality metric computation (VMAF, PSNR, and SSIM) between the reference and distorted videos.
+
             result = subprocess.run(  # Execute the FFmpeg command using subprocess.run() to compute VMAF, PSNR, and SSIM between the reference and distorted videos
                 command,  # The command list containing the FFmpeg command and its arguments
                 check=True,  # Raise a CalledProcessError if the command returns a non-zero exit status
@@ -107,6 +118,11 @@ def video_compare(reference, distorted, offset: float = 0.0) -> dict:
                 stderr=subprocess.PIPE,  # Capture the standard error of the command to be used later for parsing PSNR and SSIM values
                 text=True  # Capture the output and error as text strings instead of bytes for easier parsing
             )
+
+            elapsed = time.perf_counter() - start
+
+            print(f"[{datetime.now()}] FFMPEG END")  # Print a log message indicating the end of the FFmpeg command execution, along with the current timestamp for tracking purposes
+            print(f"FFMPEG took {elapsed:.2f} seconds")  # Print a log message indicating the total time taken for the FFmpeg command execution, along with the elapsed time in seconds for tracking purposes
 
             ffmpeg_output = result.stderr  # Capture the standard error output of the FFmpeg command, which contains information about the processing and any errors that occurred during execution
 
@@ -220,6 +236,11 @@ def video_compare(reference, distorted, offset: float = 0.0) -> dict:
         # ---------------------------------------------------------
         # RESULTS
         # ---------------------------------------------------------
+
+        print(  # Log the total time taken for video comparison and quality metric computation (VMAF, PSNR, and SSIM) between the reference and distorted videos, along with the current timestamp for tracking purposes
+            f"TOTAL video_compare took "
+            f"{time.time() - function_start:.2f} seconds"
+        )
 
         return {
             "sherboa-engine": {
