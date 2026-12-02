@@ -6,6 +6,7 @@ import subprocess
 import json
 import re
 import os
+import tempfile
 from ffprobe import get_video_metadata, get_overlap_interval, get_video_duration, get_video_r_fps
 
 
@@ -49,9 +50,12 @@ def video_compare(reference, distorted, offset: float = 0.0) -> dict:
 
     function_start = time.time()  # Record the start time of the function execution to measure the total time taken for video comparison and quality metric computation.
 
-    vmaf_output = "/tmp/vmaf.json"  # Path to the temporary output file for VMAF results in JSON format
-    psnr_output = "/tmp/psnr.log"  # Path to the temporary output file for PSNR results in log format
-    ssim_output = "/tmp/ssim.log"  # Path to the temporary output file for SSIM results in log format
+    # Create an isolated temporary directory for this analysis.
+    temp_dir = tempfile.mkdtemp(prefix="sherboa-")
+
+    vmaf_output = os.path.join(temp_dir, "vmaf.json")  # Path to the temporary output file for VMAF results in JSON format
+    psnr_output = os.path.join(temp_dir, "psnr.log")  # Path to the temporary output file for PSNR results in log format
+    ssim_output = os.path.join(temp_dir, "ssim.log")  # Path to the temporary output file for SSIM results in log format
 
     try:
         reference_metadata = get_video_metadata(reference)
@@ -254,9 +258,7 @@ def video_compare(reference, distorted, offset: float = 0.0) -> dict:
             "ssim": ssim,  # Create a dictionary to hold the SSIM results, including global, Y, U, V, and per-frame values
             "video": reference_metadata  # Include the video metadata of the reference video in the results dictionary under the "video" key, which contains information such as duration, resolution, codec, and other relevant metadata extracted from the reference video file
         }
-    finally:  # Clean up internal files, even if an error occurs
-        for path in (vmaf_output, psnr_output, ssim_output):
-            try:
-                os.remove(path)
-            except FileNotFoundError:
-                pass
+    finally:
+        # Remove the isolated temporary directory and all its contents.
+        import shutil
+        shutil.rmtree(temp_dir, ignore_errors=True)
