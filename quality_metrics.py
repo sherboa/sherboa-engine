@@ -77,6 +77,8 @@ def video_compare(reference, distorted, offset: float = 0.0) -> dict:
         )
 
         print(f"OVERLAP DURATION: {overlap_duration:.2f}s", flush=True)  # Print the overlap duration between the reference and distorted video files for debugging purposes
+        print(f"REFERENCE DURATION: {reference_duration:.2f}s", flush=True)  # Print the duration of the reference video file for debugging purposes
+        print(f"DISTORTED DURATION: {distorted_duration:.2f}s", flush=True)  # Print the duration of the distorted video file for debugging purposes
         print(f"REFERENCE FPS: {reference_fps}", flush=True)  # Print the frame rates of both videos for debugging purposes
         print(f"DISTORTED FPS: {distorted_fps}", flush=True)  # Print the frame rates of both videos for debugging purposes
 

@@ -315,9 +315,6 @@ def calculate_vmaf(request: Request, reference: UploadFile = File(...), distorte
 
     print("REFERENCE SIZE:", reference_size, flush=True)  # Print the size of the reference video file for debugging purposes
     print("DISTORTED SIZE:", distorted_size, flush=True)  # Print the size of the distorted video file for debugging purposes
-    print(f"REFERENCE DURATION: {reference_duration:.2f}s", flush=True)  # Print the duration of the reference video file for debugging purposes
-    print(f"DISTORTED DURATION: {distorted_duration:.2f}s", flush=True)  # Print the duration of the distorted video file for debugging purposes
-
 
     # Reject empty files and reset both file pointers before copying
     reference.file.seek(0)  # Move the file pointer back to the beginning of the reference video file for reading
