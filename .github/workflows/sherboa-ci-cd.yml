@@ -5,6 +5,7 @@ on:
     branches:
       - main
       - feature/docker-compose-deployment
+      - feature/async-analysis-jobs
   workflow_dispatch:
 
 
@@ -48,7 +49,7 @@ jobs:
           IMAGE_URI=557643338880.dkr.ecr.us-east-1.amazonaws.com/sherboa-engine   # Define the ECR repository URI for the sherboa-engine image
           docker build -t $IMAGE_URI:${{ github.sha }} .   # Build the Docker image and tag it with the current Git commit SHA
           docker push $IMAGE_URI:${{ github.sha }}   # Push the tagged Docker image to the Amazon ECR repository
-      
+
       - name: Deploy to EC2 via SSM   # Use AWS Systems Manager (SSM) to deploy the newly built Docker image to the specified EC2 instance
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         run: |
