@@ -1,6 +1,11 @@
 # This module tests SQLite job storage, including job creation, state transitions, and recovery.
 import pytest
 from job_store import JobStore
+import sqlite3
+import threading
+from concurrent.futures import ThreadPoolExecutor
+
+from usage_limiter import (UsageLimiter, UsageLimitExceeded,USAGE_LIMIT_MAX_ANALYSES,)
 
 
 @pytest.fixture
@@ -112,3 +117,152 @@ def test_terminal_transition_requires_processing_job(job_store, operation):
             job_store.complete_job(job_id, "/tmp/result.json")
         else:
             job_store.fail_job(job_id, "test error")
+
+
+
+def test_create_job_and_reserve_quota_atomically(tmp_path):
+    """
+    Creating a job also reserves exactly one daily quota slot.
+    """
+    db_path = tmp_path / "test.db"
+    limiter = UsageLimiter(str(db_path))
+    store = JobStore(str(db_path), usage_limiter=limiter)
+
+    job_id = create_test_job(store)
+
+    job = store.get_job(job_id)
+
+    assert job is not None
+    assert job["status"] == "queued"
+
+    with store._connect() as connection:
+        usage_count = connection.execute(
+            "SELECT COUNT(*) FROM analysis_usage"
+        ).fetchone()[0]
+
+    assert usage_count == 1
+
+
+def test_exhausted_quota_does_not_create_job(tmp_path):
+    """
+    An exhausted quota prevents job creation.
+    """
+    db_path = tmp_path / "test.db"
+    limiter = UsageLimiter(str(db_path))
+    store = JobStore(str(db_path), usage_limiter=limiter)
+
+    client_ip = "192.0.2.10"
+
+    for _ in range(USAGE_LIMIT_MAX_ANALYSES):
+        limiter.register_analysis(client_ip)
+
+    with pytest.raises(UsageLimitExceeded):
+        store.create_job(
+            client_ip=client_ip,
+            reference_path="/tmp/reference.mp4",
+            distorted_path="/tmp/distorted.mp4",
+        )
+
+    with store._connect() as connection:
+        job_count = connection.execute(
+            "SELECT COUNT(*) FROM analysis_jobs"
+        ).fetchone()[0]
+
+        usage_count = connection.execute(
+            "SELECT COUNT(*) FROM analysis_usage WHERE client_ip = ?",
+            (client_ip,),
+        ).fetchone()[0]
+
+    assert job_count == 0
+    assert usage_count == USAGE_LIMIT_MAX_ANALYSES
+
+
+def test_failed_job_insert_rolls_back_quota_reservation(tmp_path):
+    """
+    A failed job insert must roll back the quota reservation.
+    """
+    db_path = tmp_path / "test.db"
+    limiter = UsageLimiter(str(db_path))
+    store = JobStore(str(db_path), usage_limiter=limiter)
+
+    with store._connect() as connection:
+        connection.execute(
+            """
+            CREATE TRIGGER reject_job_insert
+            BEFORE INSERT ON analysis_jobs
+            BEGIN
+                SELECT RAISE(ABORT, 'simulated insert failure');
+            END
+            """
+        )
+
+    with pytest.raises(sqlite3.IntegrityError):
+        create_test_job(store)
+
+    with store._connect() as connection:
+        job_count = connection.execute(
+            "SELECT COUNT(*) FROM analysis_jobs"
+        ).fetchone()[0]
+
+        usage_count = connection.execute(
+            "SELECT COUNT(*) FROM analysis_usage"
+        ).fetchone()[0]
+
+    assert job_count == 0
+    assert usage_count == 0
+
+
+def test_concurrent_job_creation_cannot_exceed_daily_quota(tmp_path):
+    """
+    Concurrent job creation cannot exceed the per-IP daily quota.
+    """
+    db_path = tmp_path / "test.db"
+    limiter = UsageLimiter(str(db_path))
+    store = JobStore(str(db_path), usage_limiter=limiter)
+
+    client_ip = "192.0.2.10"
+    barrier = threading.Barrier(25)
+
+    def attempt_job():
+        barrier.wait()
+
+        try:
+            store.create_job(
+                client_ip=client_ip,
+                reference_path="/tmp/reference.mp4",
+                distorted_path="/tmp/distorted.mp4",
+            )
+            return True
+        except UsageLimitExceeded:
+            return False
+
+    with ThreadPoolExecutor(max_workers=25) as executor:
+        results = list(executor.map(lambda _: attempt_job(), range(25)))
+
+    assert sum(results) == USAGE_LIMIT_MAX_ANALYSES
+
+    with store._connect() as connection:
+        job_count = connection.execute(
+            "SELECT COUNT(*) FROM analysis_jobs"
+        ).fetchone()[0]
+
+        usage_count = connection.execute(
+            "SELECT COUNT(*) FROM analysis_usage WHERE client_ip = ?",
+            (client_ip,),
+        ).fetchone()[0]
+
+    assert job_count == USAGE_LIMIT_MAX_ANALYSES
+    assert usage_count == USAGE_LIMIT_MAX_ANALYSES
+
+
+def test_job_store_rejects_different_usage_database(tmp_path):
+    """
+    JobStore and UsageLimiter must share the same SQLite database.
+    """
+    job_db = tmp_path / "jobs.db"
+    usage_db = tmp_path / "usage.db"
+
+    limiter = UsageLimiter(str(usage_db))
+
+    with pytest.raises(ValueError):
+        JobStore(str(job_db), usage_limiter=limiter)

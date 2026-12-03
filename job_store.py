@@ -5,6 +5,7 @@ import sqlite3
 import time
 from pathlib import Path
 from uuid import uuid4
+from usage_limiter import UsageLimiter
 
 
 ########################################################################################################################
@@ -24,8 +25,21 @@ class JobStore:
     Persist and manage asynchronous analysis jobs using SQLite.
     """
 
-    def __init__(self, db_path: str = USAGE_DB_PATH):
+    def __init__(
+        self,
+        db_path: str = USAGE_DB_PATH,
+        usage_limiter: UsageLimiter | None = None,
+    ):
         self.db_path = str(db_path)
+        self.usage_limiter = usage_limiter
+
+        # Both components must use the same SQLite database for atomic transactions.
+        if (
+            self.usage_limiter is not None
+            and Path(self.usage_limiter.db_path).resolve()
+            != Path(self.db_path).resolve()
+        ):
+            raise ValueError("JobStore and UsageLimiter must use the same database")
 
         # Create the parent directory if it does not exist.
         Path(self.db_path).parent.mkdir(parents=True, exist_ok=True)
@@ -82,49 +96,60 @@ class JobStore:
                 """
             )
 
-    def create_job(
-        self,
-        client_ip: str,
-        reference_path: str,
-        distorted_path: str,
-        offset: float = 0.0,
-        output_format: str = "json",
-    ) -> str:
+    def create_job(self, client_ip: str, reference_path: str, distorted_path: str, offset: float = 0.0, output_format: str = "json", job_id: str | None = None,) -> str:
         """
-        Create a queued analysis job and return its UUID.
+        Atomically reserve analysis quota and create a queued job.
         """
-        job_id = str(uuid4())
+        job_id = job_id or str(uuid4())
         now = time.time()
 
         with self._connect() as connection:
-            connection.execute(
-                """
-                INSERT INTO analysis_jobs (
-                    job_id,
-                    client_ip,
-                    status,
-                    reference_path,
-                    distorted_path,
-                    offset,
-                    format,
-                    created_at,
-                    updated_at
+            # Acquire the write reservation before checking quota or creating the job.
+            connection.execute("BEGIN IMMEDIATE")
+
+            try:
+                # Reserve daily quota within this transaction when a limiter is provided.
+                if self.usage_limiter is not None:
+                    self.usage_limiter._reserve_analysis(
+                        connection,
+                        client_ip,
+                    )
+
+                connection.execute(
+                    """
+                    INSERT INTO analysis_jobs (
+                        job_id,
+                        client_ip,
+                        status,
+                        reference_path,
+                        distorted_path,
+                        offset,
+                        format,
+                        created_at,
+                        updated_at
+                    )
+                    VALUES (?, ?, 'queued', ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        job_id,
+                        client_ip,
+                        reference_path,
+                        distorted_path,
+                        offset,
+                        output_format,
+                        now,
+                        now,
+                    ),
                 )
-                VALUES (?, ?, 'queued', ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    job_id,
-                    client_ip,
-                    reference_path,
-                    distorted_path,
-                    offset,
-                    output_format,
-                    now,
-                    now,
-                ),
-            )
+
+                connection.commit()
+
+            except Exception:
+                connection.rollback()
+                raise
 
         return job_id
+
 
     def get_job(self, job_id: str) -> dict | None:
         """
