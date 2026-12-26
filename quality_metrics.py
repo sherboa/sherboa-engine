@@ -1,9 +1,12 @@
 # This is the main FastAPI application file for the VMAF, PSNR, and SSIM API. It defines the endpoints and handles video file uploads, validation, and quality metric computation.
 
+from datetime import datetime
+import time
 import subprocess
 import json
 import re
 import os
+import tempfile
 from ffprobe import get_video_metadata, get_overlap_interval, get_video_duration, get_video_r_fps
 
 
@@ -45,9 +48,14 @@ def video_compare(reference, distorted, offset: float = 0.0) -> dict:
     - A dictionary containing VMAF, PSNR and SSIM results.
     """
 
-    vmaf_output = "/tmp/vmaf.json"  # Path to the temporary output file for VMAF results in JSON format
-    psnr_output = "/tmp/psnr.log"  # Path to the temporary output file for PSNR results in log format
-    ssim_output = "/tmp/ssim.log"  # Path to the temporary output file for SSIM results in log format
+    function_start = time.time()  # Record the start time of the function execution to measure the total time taken for video comparison and quality metric computation.
+
+    # Create an isolated temporary directory for this analysis.
+    temp_dir = tempfile.mkdtemp(prefix="sherboa-")
+
+    vmaf_output = os.path.join(temp_dir, "vmaf.json")  # Path to the temporary output file for VMAF results in JSON format
+    psnr_output = os.path.join(temp_dir, "psnr.log")  # Path to the temporary output file for PSNR results in log format
+    ssim_output = os.path.join(temp_dir, "ssim.log")  # Path to the temporary output file for SSIM results in log format
 
     try:
         reference_metadata = get_video_metadata(reference)
@@ -72,6 +80,12 @@ def video_compare(reference, distorted, offset: float = 0.0) -> dict:
             distorted_duration,
             offset,
         )
+
+        print(f"OVERLAP DURATION: {overlap_duration:.2f}s", flush=True)  # Print the overlap duration between the reference and distorted video files for debugging purposes
+        print(f"REFERENCE DURATION: {reference_duration:.2f}s", flush=True)  # Print the duration of the reference video file for debugging purposes
+        print(f"DISTORTED DURATION: {distorted_duration:.2f}s", flush=True)  # Print the duration of the distorted video file for debugging purposes
+        print(f"REFERENCE FPS: {reference_fps}", flush=True)  # Print the frame rates of both videos for debugging purposes
+        print(f"DISTORTED FPS: {distorted_fps}", flush=True)  # Print the frame rates of both videos for debugging purposes
 
         command = [
             str(FFMPEG),  # Use the FFMPEG command to invoke FFmpeg for video processing
@@ -99,6 +113,10 @@ def video_compare(reference, distorted, offset: float = 0.0) -> dict:
         ]
 
         try:
+            print(f"[{datetime.now()}] FFMPEG START")  # Print a log message indicating the start of the FFmpeg command execution, along with the current timestamp for tracking purposes
+
+            start = time.perf_counter()  # Record the start time of the FFmpeg command execution to measure the time taken for video quality metric computation (VMAF, PSNR, and SSIM) between the reference and distorted videos.
+
             result = subprocess.run(  # Execute the FFmpeg command using subprocess.run() to compute VMAF, PSNR, and SSIM between the reference and distorted videos
                 command,  # The command list containing the FFmpeg command and its arguments
                 check=True,  # Raise a CalledProcessError if the command returns a non-zero exit status
@@ -107,6 +125,11 @@ def video_compare(reference, distorted, offset: float = 0.0) -> dict:
                 stderr=subprocess.PIPE,  # Capture the standard error of the command to be used later for parsing PSNR and SSIM values
                 text=True  # Capture the output and error as text strings instead of bytes for easier parsing
             )
+
+            elapsed = time.perf_counter() - start
+
+            print(f"[{datetime.now()}] FFMPEG END")  # Print a log message indicating the end of the FFmpeg command execution, along with the current timestamp for tracking purposes
+            print(f"FFMPEG took {elapsed:.2f} seconds")  # Print a log message indicating the total time taken for the FFmpeg command execution, along with the elapsed time in seconds for tracking purposes
 
             ffmpeg_output = result.stderr  # Capture the standard error output of the FFmpeg command, which contains information about the processing and any errors that occurred during execution
 
@@ -221,6 +244,11 @@ def video_compare(reference, distorted, offset: float = 0.0) -> dict:
         # RESULTS
         # ---------------------------------------------------------
 
+        print(  # Log the total time taken for video comparison and quality metric computation (VMAF, PSNR, and SSIM) between the reference and distorted videos, along with the current timestamp for tracking purposes
+            f"TOTAL video_compare took "
+            f"{time.time() - function_start:.2f} seconds"
+        )
+
         return {
             "sherboa-engine": {
                 "version": "1.5.0"
@@ -230,9 +258,7 @@ def video_compare(reference, distorted, offset: float = 0.0) -> dict:
             "ssim": ssim,  # Create a dictionary to hold the SSIM results, including global, Y, U, V, and per-frame values
             "video": reference_metadata  # Include the video metadata of the reference video in the results dictionary under the "video" key, which contains information such as duration, resolution, codec, and other relevant metadata extracted from the reference video file
         }
-    finally:  # Clean up internal files, even if an error occurs
-        for path in (vmaf_output, psnr_output, ssim_output):
-            try:
-                os.remove(path)
-            except FileNotFoundError:
-                pass
+    finally:
+        # Remove the isolated temporary directory and all its contents.
+        import shutil
+        shutil.rmtree(temp_dir, ignore_errors=True)

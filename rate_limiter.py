@@ -14,9 +14,7 @@ RATE_LIMIT_WINDOW_SECONDS = 60  # Duration of the rolling rate-limit window
 RATE_LIMIT_MAX_REQUESTS = 30  # Maximum general requests allowed per IP within the window
 RATE_LIMIT_CLEANUP_INTERVAL_SECONDS = 60  # How often expired client records are removed
 RATE_LIMIT_MAX_TRACKED_IPS = 5000  # Maximum number of client IPs tracked in the general rate limiter
-RATE_LIMIT_MAX_ANALYSES = 5  # Maximum /vmaf requests allowed per IP within the same window
-
-
+RATE_LIMIT_MAX_ANALYSES = 5  # Maximum analysis requests to /vmaf or /jobs allowed per IP within the same window
 ########################################################################################################################
 # SHARED STATE AND LOCKS
 ########################################################################################################################
@@ -62,8 +60,8 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
         authorized reverse proxy. Otherwise, request.client.host may identify
         the proxy rather than the actual visitor.
 
-        The general limit applies to all paths. Requests to /vmaf are also
-        subject to the stricter analysis-specific limit.
+        The general limit applies to all paths. Requests to /vmaf and /jobs
+        are also subject to the stricter analysis-specific limit.
         """
         # Use the client IP identified by Uvicorn, not an untrusted header
         client_ip = request.client.host if request.client else "unknown"
@@ -132,7 +130,7 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
             timestamps.append(now)  # Count this request against the general limit; a request rejected by the analysis-specific limit still counts here
 
             # Apply a stricter limit to the resource-intensive video analysis endpoint
-            if request.url.path == "/vmaf":
+            if request.url.path in {"/vmaf", "/jobs"}:
                 analyses = analysis_timestamps.get(client_ip)
 
                 if analyses is None:

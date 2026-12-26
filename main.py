@@ -5,7 +5,10 @@ import tempfile
 import shutil
 import math
 import re
-from uuid import UUID
+import json
+from pathlib import Path
+from uuid import UUID, uuid4
+from fastapi.responses import FileResponse, JSONResponse
 from fastapi import FastAPI, UploadFile, File, HTTPException, Response, Depends, Request, Form
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
@@ -15,6 +18,7 @@ from exports import (generate_csv, generate_xml)
 from ffprobe import (is_valid_video, get_video_dimensions, get_video_duration, get_video_metadata, are_durations_compatible, get_overlap_interval)
 from rate_limiter import RateLimitMiddleware, limit_analysis_concurrency
 from usage_limiter import UsageLimiter, UsageLimitExceeded, USAGE_LIMIT_MAX_ANALYSES
+from job_store import JobStore
 import thumbnails
 
 ########################################################################################################################
@@ -30,6 +34,10 @@ FRONTEND_URL = "https://sherboa.com"  # Authorized frontend origin for cross-ori
 app = FastAPI()  # Create a FastAPI application instance
 app.add_middleware(RateLimitMiddleware)  # Add a custom middleware to limit concurrent video analyses to one at a time, returning HTTP 429 if another analysis is already in progress
 usage_limiter = UsageLimiter()  # Persistent rolling-window quota shared across container recreations
+job_store = JobStore(usage_limiter=usage_limiter)
+
+# Store uploaded videos and job results alongside the persistent SQLite database.
+JOBS_ROOT = Path(usage_limiter.db_path).parent / "jobs"
 
 ########################################################################################################################
 # CORS CONFIGURATION
@@ -240,6 +248,373 @@ def prepare_videos(reference: UploadFile = File(...), distorted: UploadFile = Fi
             status_code=500,
             detail="video preparation failed",
         )
+
+
+
+########################################################################################################################
+# ASYNCHRONOUS ANALYSIS JOB CREATION ENDPOINT
+########################################################################################################################
+@app.post("/jobs", status_code=202)
+def create_analysis_job(request: Request, reference: UploadFile = File(...), distorted: UploadFile = File(...), format: str = Form("json"), offset: float = Form(0.0), ) -> JSONResponse:
+    """
+    Validate uploaded videos, persist them, reserve analysis quota,
+    and enqueue an asynchronous analysis job.
+    """
+
+    # Validate the requested output format
+    if format not in {"json", "csv", "xml", "png", "psnr_png", "ssim_png"}:
+        raise HTTPException(
+            status_code=400,
+            detail="invalid format. Supported formats: json, csv, xml, png, psnr_png, ssim_png",
+        )
+
+    # Validate the synchronization offset
+    if not math.isfinite(offset):
+        raise HTTPException(
+            status_code=400,
+            detail="offset must be a finite number",
+        )
+
+    # Ensure both uploads include filenames
+    if not reference.filename or not distorted.filename:
+        raise HTTPException(
+            status_code=400,
+            detail="invalid input: both video files must be provided",
+        )
+
+    # Determine upload sizes without loading the entire files into memory
+    reference.file.seek(0, 2)
+    reference_size = reference.file.tell()
+
+    distorted.file.seek(0, 2)
+    distorted_size = distorted.file.tell()
+
+    if reference_size > MAX_FILE_SIZE or distorted_size > MAX_FILE_SIZE:
+        raise HTTPException(
+            status_code=413,
+            detail=f"file size exceeds the limit of {MAX_FILE_SIZE / (1024 * 1024)} MB",
+        )
+
+    if reference_size == 0 or distorted_size == 0:
+        raise HTTPException(
+            status_code=400,
+            detail="both video files must contain data",
+        )
+
+    # Identify the client before creating persistent files
+    if not request.client or not request.client.host:
+        raise HTTPException(
+            status_code=500,
+            detail="unable to identify client IP",
+        )
+
+    client_ip = request.client.host
+
+    # Generate the ID before saving the files
+    job_id = str(uuid4())
+    job_dir = JOBS_ROOT / job_id
+
+    reference_path = job_dir / "reference.mp4"
+    distorted_path = job_dir / "distorted.mp4"
+
+    try:
+        job_dir.mkdir(parents=True, exist_ok=False)
+
+        # Persist both uploads so the worker can access them after this request ends
+        reference.file.seek(0)
+        with reference_path.open("wb") as output_file:
+            shutil.copyfileobj(reference.file, output_file)
+
+        distorted.file.seek(0)
+        with distorted_path.open("wb") as output_file:
+            shutil.copyfileobj(distorted.file, output_file)
+
+        # Inspect and validate both persisted videos
+        try:
+            if not is_valid_video(str(reference_path)) or not is_valid_video(str(distorted_path)):
+                raise HTTPException(
+                    status_code=400,
+                    detail="invalid video file",
+                )
+
+            reference_width, reference_height = get_video_dimensions(str(reference_path))
+            distorted_width, distorted_height = get_video_dimensions(str(distorted_path))
+
+            if (reference_width, reference_height) != (distorted_width, distorted_height):
+                raise HTTPException(
+                    status_code=400,
+                    detail="video dimensions must match",
+                )
+
+            reference_duration = get_video_duration(str(reference_path))
+            distorted_duration = get_video_duration(str(distorted_path))
+
+            try:
+                get_overlap_interval(
+                    reference_duration,
+                    distorted_duration,
+                    offset,
+                )
+            except ValueError as error:
+                raise HTTPException(
+                    status_code=400,
+                    detail=str(error),
+                )
+
+        except TimeoutExpired:
+            raise HTTPException(
+                status_code=504,
+                detail="video inspection timed out",
+            )
+
+        except CalledProcessError:
+            raise HTTPException(
+                status_code=400,
+                detail="invalid video file",
+            )
+
+        # Atomically reserve the daily quota and create the queued job
+        try:
+            job_store.create_job(
+                client_ip=client_ip,
+                reference_path=str(reference_path),
+                distorted_path=str(distorted_path),
+                offset=offset,
+                output_format=format,
+                job_id=job_id,
+            )
+
+        except UsageLimitExceeded as error:
+            raise HTTPException(
+                status_code=429,
+                detail=(
+                    f"analysis limit reached: maximum "
+                    f"{USAGE_LIMIT_MAX_ANALYSES} analyses per IP "
+                    f"in a rolling 24-hour window; please try again later."
+                ),
+                headers={"Retry-After": str(error.retry_after)},
+            )
+
+        return JSONResponse(
+            status_code=202,
+            content={
+                "job_id": job_id,
+                "status": "queued",
+            },
+            headers={
+                "Location": f"/jobs/{job_id}",
+            },
+        )
+
+    except HTTPException:
+        shutil.rmtree(job_dir, ignore_errors=True)
+        raise
+
+    except Exception as error:
+        shutil.rmtree(job_dir, ignore_errors=True)
+
+        print(f"Job creation failed: {error}", flush=True)
+
+        raise HTTPException(
+            status_code=500,
+            detail="job creation failed",
+        )
+
+
+
+########################################################################################################################
+# ASYNCHRONOUS ANALYSIS JOB STATUS ENDPOINT
+########################################################################################################################
+@app.get("/jobs/{job_id}")
+def get_analysis_job(job_id: str, request: Request) -> dict:
+    """
+    Return the status of an asynchronous analysis job.
+
+    Only the client IP that created the job can retrieve its status.
+    """
+
+    # Accept only canonical UUIDs
+    try:
+        canonical_id = str(UUID(job_id))
+    except (ValueError, AttributeError):
+        raise HTTPException(
+            status_code=404,
+            detail="job not found",
+        )
+
+    if canonical_id != job_id:
+        raise HTTPException(
+            status_code=404,
+            detail="job not found",
+        )
+
+    # Identify the requesting client
+    if not request.client or not request.client.host:
+        raise HTTPException(
+            status_code=500,
+            detail="unable to identify client IP",
+        )
+
+    client_ip = request.client.host
+
+    # Retrieve the job from persistent storage
+    job = job_store.get_job(job_id)
+
+    # Do not disclose whether a job exists if it belongs to another IP.
+    if job is None or job["client_ip"] != client_ip:
+        raise HTTPException(
+            status_code=404,
+            detail="job not found",
+        )
+
+    # Avoid exposing internal exception details or filesystem paths
+    error = "analysis failed" if job["status"] == "failed" else None
+
+    return {
+        "job_id": job["job_id"],
+        "status": job["status"],
+        "format": job["format"],
+        "created_at": job["created_at"],
+        "updated_at": job["updated_at"],
+        "started_at": job["started_at"],
+        "completed_at": job["completed_at"],
+        "result_available": job["status"] == "completed",
+        "error": error,
+    }
+
+
+
+@app.get("/jobs/{job_id}/result")
+def get_job_result(job_id: str, request: Request):
+    # Validate UUID format and canonical representation
+    try:
+        parsed_job_id = UUID(job_id)
+    except ValueError:
+        raise HTTPException(status_code=400, detail="invalid job ID")
+
+    if str(parsed_job_id) != job_id:
+        raise HTTPException(status_code=400, detail="invalid job ID")
+
+    if not request.client or not request.client.host:
+        raise HTTPException(
+            status_code=500,
+            detail="unable to identify client IP",
+        )
+
+    if not request.client or not request.client.host:
+        raise HTTPException(
+            status_code=500,
+            detail="unable to identify client IP",
+        )
+
+    # Retrieve the job and enforce IP ownership
+    client_ip = request.client.host
+    job = job_store.get_job(job_id)
+
+    if job is None or job["client_ip"] != client_ip:
+        raise HTTPException(status_code=404, detail="job not found")
+
+    # Results are only available after successful processing
+    if job["status"] in ("queued", "processing"):
+        raise HTTPException(
+            status_code=409,
+            detail="analysis is not completed yet"
+        )
+
+    if job["status"] == "failed":
+        raise HTTPException(
+            status_code=409,
+            detail="analysis failed"
+        )
+
+    if job["status"] != "completed":
+        raise HTTPException(
+            status_code=500,
+            detail="unexpected job status"
+        )
+
+    # Validate the persisted result path before reading it
+    if not job["result_path"]:
+        raise HTTPException(
+            status_code=500,
+            detail="analysis result is unavailable"
+        )
+
+    expected_job_dir = (JOBS_ROOT / job_id).resolve()
+    result_path = Path(job["result_path"]).resolve()
+
+    if result_path.parent != expected_job_dir:
+        raise HTTPException(
+            status_code=500,
+            detail="analysis result is unavailable"
+        )
+
+    # Load the result generated by the worker
+    try:
+        with result_path.open("r", encoding="utf-8") as file:
+            result = json.load(file)
+    except (OSError, json.JSONDecodeError):
+        raise HTTPException(
+            status_code=500,
+            detail="analysis result is unavailable"
+        )
+
+    if not isinstance(result, dict):
+        raise HTTPException(
+            status_code=500,
+            detail="invalid analysis result"
+        )
+
+    # Return the requested output format
+    output_format = job["format"]
+
+    if output_format == "csv":
+        return Response(
+            content=generate_csv(result),
+            media_type="text/csv",
+            headers={
+                "Content-Disposition": "attachment; filename=results.csv"
+            }
+        )
+
+    if output_format == "xml":
+        return Response(
+            content=generate_xml(result),
+            media_type="application/xml",
+            headers={
+                "Content-Disposition": "attachment; filename=results.xml"
+            }
+        )
+
+    if output_format == "png":
+        return Response(
+            content=generate_vmaf_graph(result),
+            media_type="image/png",
+            headers={
+                "Content-Disposition": "attachment; filename=vmaf-graph.png"
+            }
+        )
+
+    if output_format == "psnr_png":
+        return Response(
+            content=generate_psnr_graph(result),
+            media_type="image/png",
+            headers={
+                "Content-Disposition": "attachment; filename=psnr-graph.png"
+            }
+        )
+
+    if output_format == "ssim_png":
+        return Response(
+            content=generate_ssim_graph(result),
+            media_type="image/png",
+            headers={
+                "Content-Disposition": "attachment; filename=ssim-graph.png"
+            }
+        )
+
+    # Default format: JSON
+    return result
 
 
 

@@ -75,6 +75,56 @@ class UsageLimiter:
                 """
             )
 
+
+    def _reserve_analysis(self, connection: sqlite3.Connection, client_ip: str) -> None:
+        """
+        Reserve one analysis using an existing SQLite connection.
+
+        The caller owns the transaction and is responsible for committing or rolling it back.
+        """
+        now = time.time()
+
+        # Anything at or before this timestamp is outside the 24-hour window
+        cutoff = now - USAGE_LIMIT_WINDOW_SECONDS
+
+        # Delete expired records to keep the database from growing forever
+        connection.execute(
+            "DELETE FROM analysis_usage WHERE started_at <= ?",
+            (cutoff,),
+        )
+
+        row = connection.execute(
+            """
+            SELECT COUNT(*), MIN(started_at)
+            FROM analysis_usage
+            WHERE client_ip = ? AND started_at > ?
+            """,
+            (client_ip, cutoff),
+        ).fetchone()
+
+        count, oldest_timestamp = row
+
+        if count >= USAGE_LIMIT_MAX_ANALYSES:
+            # The oldest active record determines when the next slot becomes available
+            retry_after = max(
+                1,
+                math.ceil(
+                    oldest_timestamp
+                    + USAGE_LIMIT_WINDOW_SECONDS
+                    - now
+                ),
+            )
+
+            raise UsageLimitExceeded(retry_after)
+
+        connection.execute(
+            """
+            INSERT INTO analysis_usage (client_ip, started_at)
+            VALUES (?, ?)
+            """,
+            (client_ip, now),
+        )
+
     def register_analysis(self, client_ip: str) -> None:
         """
         Atomically reserve one analysis for an IP.
@@ -82,53 +132,17 @@ class UsageLimiter:
         Raises UsageLimitExceeded when the IP has reached its quota.
         Rejected attempts are not recorded.
         """
-        now = time.time()
-
-        # Anything at or before this timestamp is outside the 24-hour window
-        cutoff = now - USAGE_LIMIT_WINDOW_SECONDS
-
         with self._connect() as connection:
-            # Acquire the write reservation before checking the count; this serializes quota checks across concurrent DB connections, preventing simultaneous requests from exceeding the limit
+            # Serialize quota checks across concurrent database connections
             connection.execute("BEGIN IMMEDIATE")
 
-            # Delete expired records to keep the database from growing forever; this cleanup does not affect any records inside the active window
-            connection.execute(
-                "DELETE FROM analysis_usage WHERE started_at <= ?",
-                (cutoff,),
-            )
-
-            row = connection.execute(
-                """
-                SELECT COUNT(*), MIN(started_at)
-                FROM analysis_usage
-                WHERE client_ip = ? AND started_at > ?
-                """,
-                (client_ip, cutoff),
-            ).fetchone()
-
-            count, oldest_timestamp = row
-
-            if count >= USAGE_LIMIT_MAX_ANALYSES:
-                # The oldest active record determines when this IP gets its next available slot in the rolling window
-                retry_after = max(
-                    1,
-                    math.ceil(
-                        oldest_timestamp
-                        + USAGE_LIMIT_WINDOW_SECONDS
-                        - now
-                    ),
-                )
-
-                # Commit the expired-record cleanup, but do not record this rejected attempt as a consumed analysis
+            try:
+                self._reserve_analysis(connection, client_ip)
                 connection.commit()
-                raise UsageLimitExceeded(retry_after)
-
-            # Reserve the quota immediately before actual video processing; once registered, the analysis counts even if processing fails
-            connection.execute(
-                """
-                INSERT INTO analysis_usage (client_ip, started_at)
-                VALUES (?, ?)
-                """,
-                (client_ip, now),
-            )
-            connection.commit()
+            except UsageLimitExceeded:
+                # Preserve expired-record cleanup without recording rejected attempts
+                connection.commit()
+                raise
+            except Exception:
+                connection.rollback()
+                raise
